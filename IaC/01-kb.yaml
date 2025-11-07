@@ -1,0 +1,273 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  FinAI Guardian - Core Knowledge Base + Vector Store (OpenSearch Serverless) + S3 Data Source.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: FinAIGuardian
+  ProjectNameLowercase:
+    Type: String
+    Default: finai-guardian
+  AOSSCollectionName:
+    Type: String
+    Default: finai-kb-vec
+    AllowedPattern: '^[a-z][a-z0-9-]{2,31}$'
+  VectorIndexName:
+    Type: String
+    Default: kb-index
+  EmbeddingModelId:
+    Type: String
+    Default: amazon.titan-embed-text-v1
+  EmbeddingDimension:
+    Type: Number
+    Default: 1536
+    Description: Vector dimension for embedding model (e.g., Titan v1 = 1536)
+  RegsBucketName:
+    Type: String
+    Default: finai-guardian-regs
+  RegsPrefix:
+    Type: String
+    Default: regs/
+  KBName:
+    Type: String
+    Default: finai-kb
+
+Resources:
+  # ---------------- S3 corpus bucket ----------------
+  RegsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref RegsBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+
+  RegsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref RegsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !Sub arn:aws:s3:::${RegsBucketName}
+              - !Sub arn:aws:s3:::${RegsBucketName}/*
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  # ---------------- OpenSearch Serverless policies & collection ----------------
+  EncryptionPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub ${ProjectNameLowercase}-enc
+      Type: encryption
+      Description: Encryption policy for FinAI Guardian collection
+      Policy: !Sub >
+        {"Rules":[{"ResourceType":"collection","Resource":["collection/${AOSSCollectionName}"]}],"AWSOwnedKey":true}
+
+  NetworkPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub ${ProjectNameLowercase}-net
+      Type: network
+      Description: Network policy (public for demo; prefer VPC in prod)
+      Policy:
+        Fn::Sub: |
+          [
+            {
+              "Rules": [
+                { "ResourceType":"collection", "Resource":["collection/${AOSSCollectionName}"] },
+                { "ResourceType":"dashboard", "Resource":["collection/${AOSSCollectionName}"] }
+              ],
+              "AllowFromPublic": true
+            }
+          ]
+
+  AossCollection:
+    Type: AWS::OpenSearchServerless::Collection
+    DependsOn: [ EncryptionPolicy, NetworkPolicy ]
+    Properties:
+      Name: !Ref AOSSCollectionName
+      Type: VECTORSEARCH
+      Description: FinAI Guardian vector collection
+
+  # ---------------- Roles ----------------
+  KBRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectNameLowercase}-kb-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                "aws:SourceAccount": !Ref AWS::AccountId
+              ArnLike:
+                "aws:SourceArn": !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/*
+      Policies:
+        - PolicyName: BedrockEmbedInvoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'bedrock:ListFoundationModels'
+                  - 'bedrock:ListCustomModels'
+                Resource: "*"
+              - Effect: Allow
+                Action: 'bedrock:InvokeModel'
+                Resource: !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+        - PolicyName: KBAccessS3
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 's3:GetObject'
+                  - 's3:ListBucket'
+                Resource:
+                  - !Sub arn:aws:s3:::${RegsBucketName}
+                  - !Sub arn:aws:s3:::${RegsBucketName}/*
+        - PolicyName: KBAccessAOSS
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # IAM side: allow data-plane API calls
+              - Effect: Allow
+                Action: 'aoss:APIAccessAll'
+                Resource: !GetAtt AossCollection.Arn
+        - PolicyName: KBChatRAG
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'bedrock:RetrieveAndGenerate'
+                Resource: "*"
+
+  
+
+  # Data access policy must name both principals that will touch the collection/index
+  AossAccessPolicy:
+    Type: AWS::OpenSearchServerless::AccessPolicy
+    Properties:
+      Name: !Sub ${ProjectNameLowercase}-access
+      Type: data
+      Description: Access for Bedrock KB and index-initializer to AOSS collection
+      Policy:
+        Fn::Sub: |
+          [
+            {
+              "Rules": [
+                {
+                  "ResourceType": "index",
+                  "Resource": ["index/${AOSSCollectionName}/*"],
+                  "Permission": [
+                    "aoss:DescribeIndex",
+                    "aoss:CreateIndex",
+                    "aoss:UpdateIndex",
+                    "aoss:ReadDocument",
+                    "aoss:WriteDocument"
+                  ]
+                },
+                {
+                  "ResourceType": "collection",
+                  "Resource": ["collection/${AOSSCollectionName}"],
+                  "Permission": [
+                    "aoss:CreateCollectionItems",
+                    "aoss:UpdateCollectionItems",
+                    "aoss:DescribeCollectionItems"
+                  ]
+                }
+              ],
+              "Principal": [
+                "arn:aws:iam::${AWS::AccountId}:role/${ProjectNameLowercase}-kb-role"
+              ]
+            }
+          ]
+
+  
+
+  # ---------------- Bedrock Knowledge Base & Data Source ----------------
+
+  KBIndex:
+    Type: AWS::OpenSearchServerless::Index
+    Properties:
+      CollectionEndpoint: !GetAtt AossCollection.CollectionEndpoint
+      IndexName: !Ref VectorIndexName
+
+  KnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    DependsOn:
+      - KBIndex
+    Properties:
+      Name: !Ref KBName
+      Description: FinAI Guardian RAG Knowledge Base
+      RoleArn: !GetAtt KBRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: VECTOR
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+      StorageConfiguration:
+        Type: OPENSEARCH_SERVERLESS
+        OpensearchServerlessConfiguration:
+          CollectionArn: !GetAtt AossCollection.Arn
+          VectorIndexName: !Ref VectorIndexName
+          FieldMapping:
+            VectorField: vector
+            TextField: text
+            MetadataField: metadata
+
+  CorpusDataSource:
+    Type: AWS::Bedrock::DataSource
+    Properties:
+      KnowledgeBaseId: !GetAtt KnowledgeBase.KnowledgeBaseId
+      Name: !Sub ${ProjectNameLowercase}-s3-ds
+      DataSourceConfiguration:
+        Type: S3
+        S3Configuration:
+          BucketArn: !Sub arn:aws:s3:::${RegsBucketName}
+          InclusionPrefixes:
+            - !Ref RegsPrefix
+      DataDeletionPolicy: RETAIN
+
+# ---------------- Outputs ----------------
+Outputs:
+  OutKBId:
+    Description: Knowledge Base ID
+    Value: !GetAtt KnowledgeBase.KnowledgeBaseId
+    Export:
+      Name: !Sub ${AWS::StackName}-KBId
+  OutKBArn:
+    Description: Knowledge Base ARN
+    Value: !GetAtt KnowledgeBase.KnowledgeBaseArn
+    Export:
+      Name: !Sub ${AWS::StackName}-KBArn
+  OutDataSourceId:
+    Description: Data Source ID
+    Value: !GetAtt CorpusDataSource.DataSourceId
+    Export:
+      Name: !Sub ${AWS::StackName}-DataSourceId
+  OutCollectionArn:
+    Description: AOSS Collection ARN
+    Value: !GetAtt AossCollection.Arn
+  OutCollectionEndpoint:
+    Description: AOSS Collection Endpoint
+    Value: !GetAtt AossCollection.CollectionEndpoint
+  OutRegsBucket:
+    Description: S3 corpus bucket for regulations
+    Value: !Ref RegsBucketName

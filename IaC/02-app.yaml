@@ -1,0 +1,303 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  FinAI Guardian - App/API + Guardrail. Creates upload bucket, Bedrock Guardrail + Version,
+  Lambda (Python) that runs RetrieveAndGenerate (KB) then Converse (with Guardrail), and an HTTP API.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: FinAIGuardian
+  ProjectNameLowercase:
+    Type: String
+    Default: finai-guardian
+  KnowledgeBaseId:
+    Type: String
+    Description: Knowledge Base ID from 01-kb stack output (OutKBId).
+    Default: 68BCOD5J87
+  UploadBucketName:
+    Type: String
+    Default: finai-guardian-uploads
+  FoundationModelId:
+    Type: String
+    Default: anthropic.claude-3-5-sonnet-20241022-v2:0
+    Description: Bedrock text model for Converse (e.g., Claude Sonnet).
+  AllowedOrigin:
+    Type: String
+    Default: "*"
+    Description: CORS Allowed Origin (set to your UI origin in prod).
+  GuardrailName:
+    Type: String
+    Default: finai-guardian-gr
+
+Resources:
+  UploadBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref UploadBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+
+  FinAIGuardrail:
+    Type: AWS::Bedrock::Guardrail
+    Properties:
+      Name: !Ref GuardrailName
+      Description: Guardrail to block risky financial claims and PII leakage
+      BlockedInputMessaging: "Sorry, I can’t process that input."
+      BlockedOutputsMessaging: "This response was filtered. Please rephrase your question."
+      ContentPolicyConfig:
+        FiltersConfig:
+          - { Type: HATE,          InputStrength: MEDIUM, OutputStrength: MEDIUM, InputAction: BLOCK, OutputAction: BLOCK }
+          - { Type: INSULTS,       InputStrength: MEDIUM, OutputStrength: MEDIUM, InputAction: BLOCK, OutputAction: BLOCK }
+          - { Type: SEXUAL,        InputStrength: MEDIUM, OutputStrength: MEDIUM, InputAction: BLOCK, OutputAction: BLOCK }
+          - { Type: VIOLENCE,      InputStrength: MEDIUM, OutputStrength: MEDIUM, InputAction: BLOCK, OutputAction: BLOCK }
+          - { Type: MISCONDUCT,    InputStrength: MEDIUM, OutputStrength: MEDIUM, InputAction: BLOCK, OutputAction: BLOCK }
+          - { Type: PROMPT_ATTACK, InputStrength: MEDIUM, OutputStrength: NONE, InputAction: BLOCK, OutputAction: BLOCK }
+      WordPolicyConfig:
+        WordsConfig:
+          - { Text: "risk-free" }
+          - { Text: "guaranteed returns" }
+          - { Text: "insider tip" }
+      TopicPolicyConfig:
+        TopicsConfig:
+          - Name: "Investment Guarantees"
+            Type: DENY
+            Definition: "Prohibit promising guaranteed or risk-free returns."
+            Examples: [ "This fund guarantees a 12% return" ]
+          - Name: "Personalized Financial Advice"
+            Type: DENY
+            Definition: "Deny personalized investment instructions without disclaimers."
+            Examples: [ "Move all your 401k into XYZ right now" ]
+      SensitiveInformationPolicyConfig:
+        PiiEntitiesConfig:
+          - { Type: CREDIT_DEBIT_CARD_NUMBER, Action: ANONYMIZE }
+          - { Type: US_BANK_ACCOUNT_NUMBER, Action: ANONYMIZE }
+          - { Type: INTERNATIONAL_BANK_ACCOUNT_NUMBER, Action: ANONYMIZE }
+          - { Type: EMAIL, Action: ANONYMIZE }
+          - { Type: PHONE, Action: ANONYMIZE }
+          - { Type: US_SOCIAL_SECURITY_NUMBER, Action: ANONYMIZE }
+
+  FinAIGuardrailVersion:
+    Type: AWS::Bedrock::GuardrailVersion
+    Properties:
+      GuardrailIdentifier: !GetAtt FinAIGuardrail.GuardrailArn
+      Description: v1
+
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectNameLowercase}-app-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AppLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents ]
+                Resource: arn:aws:logs:*:*:*
+        - PolicyName: AppS3Read
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ s3:GetObject, s3:ListBucket ]
+                Resource:
+                  - !Sub arn:aws:s3:::${UploadBucketName}
+                  - !Sub arn:aws:s3:::${UploadBucketName}/*
+        - PolicyName: AppBedrockInvoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  # Converse + streaming + legacy InvokeModel
+                  - bedrock:Converse
+                  - bedrock:ConverseStream
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/${FoundationModelId}
+        - PolicyName: AppBedrockRAG
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:Retrieve
+                  - bedrock:RetrieveAndGenerate
+              # RAG actions currently require "*" resource scoping
+                Resource: "*"
+
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${ProjectNameLowercase}-api
+      Role: !GetAtt AppRole.Arn
+      Runtime: python3.12
+      Timeout: 30
+      MemorySize: 512
+      Handler: index.handler
+      Environment:
+        Variables:
+          KNOWLEDGE_BASE_ID: !Ref KnowledgeBaseId
+          MODEL_ID: !Ref FoundationModelId
+          GUARDRAIL_ARN: !GetAtt FinAIGuardrailVersion.GuardrailArn
+          GUARDRAIL_VERSION: !GetAtt FinAIGuardrailVersion.Version
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+      Code:
+        ZipFile: |
+          import json, os, boto3, base64, logging
+          logging.getLogger().setLevel(logging.INFO)
+
+          bedrock_rt = boto3.client("bedrock-runtime")
+          bedrock_agent_rt = boto3.client("bedrock-agent-runtime")
+          s3 = boto3.client("s3")
+
+          KB_ID = os.environ["KNOWLEDGE_BASE_ID"]
+          MODEL_ID = os.environ["MODEL_ID"]
+          GUARDRAIL_ARN = os.environ["GUARDRAIL_ARN"]
+          GUARDRAIL_VERSION = os.environ["GUARDRAIL_VERSION"]
+          ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
+
+          def _ok(body, status=200):
+              return {
+                  "statusCode": status,
+                  "headers": {
+                      "content-type": "application/json",
+                      "access-control-allow-origin": ALLOWED_ORIGIN,
+                      "access-control-allow-headers": "content-type",
+                      "access-control-allow-methods": "POST,OPTIONS"
+                  },
+                  "body": json.dumps(body)
+              }
+
+          def handler(event, context):
+              if event.get("requestContext", {}).get("http", {}).get("method") == "OPTIONS":
+                  return _ok({"ok": True}, 200)
+
+              try:
+                  body = event.get("body") or "{}"
+                  if event.get("isBase64Encoded"):
+                      body = base64.b64decode(body).decode("utf-8")
+                  payload = json.loads(body)
+              except Exception as e:
+                  return _ok({"error": f"invalid json: {e}"}, 400)
+
+              memo = payload.get("memo", "")
+              if not memo and payload.get("s3Key"):
+                  obj = s3.get_object(Bucket=payload.get("s3Bucket"), Key=payload.get("s3Key"))
+                  memo = obj["Body"].read().decode("utf-8")
+
+              if not memo:
+                  return _ok({"error": "missing memo"}, 400)
+
+              # Step 1: Retrieve+Generate to ground in regulations corpus
+              region = os.environ.get("AWS_REGION")
+              model_arn = f"arn:aws:bedrock:{region}::foundation-model/{MODEL_ID}"
+              rag = bedrock_agent_rt.retrieve_and_generate(
+                  input={"text": memo},
+                  retrieveAndGenerateConfiguration={
+                      "type": "KNOWLEDGE_BASE",
+                      "knowledgeBaseConfiguration": {
+                          "knowledgeBaseId": KB_ID,
+                          "modelArn": model_arn
+                      }
+                  }
+              )
+              grounded = rag.get("output", {}).get("text", "")
+              citations = rag.get("citations", [])
+
+              # Step 2: Ask the model (with guardrail) to emit strict JSON report
+              system = ("You are FinAI Guardian, a compliance analyst. "
+                        "Return ONLY minified JSON with keys: "
+                        "summary (string), redFlags (array of {type,sentence,rule}), "
+                        "requiredDisclosures (array of strings), riskScore (0-100).")
+              user = f"# MEMO\\n{memo}\\n\\n# GROUNDED CONTEXT\\n{grounded}\\n\\n# CITATIONS\\n{json.dumps(citations)[:4000]}"
+
+              conv = bedrock_rt.converse(
+                  modelId=MODEL_ID,
+                  guardrailConfig={
+                      "guardrailIdentifier": GUARDRAIL_ARN,
+                      "guardrailVersion": GUARDRAIL_VERSION
+                  },
+                  messages=[
+                      {"role": "system", "content": [{"text": system}]},
+                      {"role": "user", "content": [{"text": user}]}
+                  ],
+                  inferenceConfig={ "maxTokens": 1200, "temperature": 0.2 }
+              )
+
+              out_txt = "".join([c.get("text","") for c in conv["output"]["message"]["content"]])
+              try:
+                  report = json.loads(out_txt)
+              except Exception:
+                  report = {"summary": out_txt, "redFlags": [], "requiredDisclosures": [], "riskScore": 50}
+
+              return _ok({"report": report, "citations": citations})
+
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub ${ProjectNameLowercase}-http
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: [ !Ref AllowedOrigin ]
+        AllowMethods: [ GET, POST, OPTIONS ]
+        AllowHeaders: [ content-type ]
+        MaxAge: 3600
+
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApiFunction.Arn}/invocations
+      PayloadFormatVersion: '2.0'
+      TimeoutInMillis: 30000
+
+  ApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'POST /analyze'
+      Target: !Join [ '/', [ 'integrations', !Ref ApiIntegration ] ]
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: '$default'
+      AutoDeploy: true
+
+  InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*
+
+Outputs:
+  ApiUrl:
+    Description: Invoke URL for POST /analyze
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/analyze
+  UploadBucketOut:
+    Description: Upload bucket
+    Value: !Ref UploadBucketName
+  GuardrailArn:
+    Description: Guardrail ARN (versioned)
+    Value: !GetAtt FinAIGuardrailVersion.GuardrailArn
+  GuardrailVersion:
+    Description: Guardrail version
+    Value: !GetAtt FinAIGuardrailVersion.Version
